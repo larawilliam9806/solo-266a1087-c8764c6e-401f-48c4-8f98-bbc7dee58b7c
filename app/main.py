@@ -74,9 +74,21 @@ def _active_pool(conn: Connection) -> tuple[int | None, list[ipaddress.IPv6Netwo
     return pool_id, [ipaddress.ip_network(r["cidr"]) for r in block_rows]
 
 
+def _is_live(row: Any, now: str) -> bool:
+    """A lease counts as live only when it is unexpired and not revoked.
+
+    ``revoked_at`` survives clock rollbacks and restarts, so a lease whose
+    addresses were reallocated can never be resurrected by turning the host
+    clock backwards.
+    """
+    return row["revoked_at"] is None and row["expires_at"] > now
+
+
 def _unexpired_leases(conn: Connection, now: str) -> list[Any]:
     return conn.execute(
-        "SELECT * FROM leases WHERE expires_at > ? ORDER BY id", (now,)
+        "SELECT * FROM leases "
+        "WHERE revoked_at IS NULL AND expires_at > ? ORDER BY id",
+        (now,),
     ).fetchall()
 
 
@@ -84,6 +96,35 @@ def _site_leases(conn: Connection, site_id: str) -> list[Any]:
     return conn.execute(
         "SELECT * FROM leases WHERE site_id=? ORDER BY id", (site_id,)
     ).fetchall()
+
+
+def _revoke_reallocated(
+    conn: Connection, new_net: ipaddress.IPv6Network, now: str
+) -> int:
+    """Permanently invalidate leases whose addresses overlap ``new_net``.
+
+    The live-lease guard in :func:`find_free_subnet` means any overlapped row
+    reached here is already expired; the expiry predicate is kept explicitly
+    so a live lease can never be revoked by mistake.  Revocation covers full
+    and partial overlaps (independent of prefix length) and the rows stay in
+    the table for history, keeping their original ``expires_at``.
+    """
+    rows = conn.execute(
+        "SELECT id, cidr FROM leases "
+        "WHERE revoked_at IS NULL AND expires_at <= ?",
+        (now,),
+    ).fetchall()
+    ids = [
+        row["id"]
+        for row in rows
+        if new_net.overlaps(ipaddress.ip_network(row["cidr"]))
+    ]
+    if ids:
+        conn.executemany(
+            "UPDATE leases SET revoked_at=? WHERE id=?",
+            [(now, lease_id) for lease_id in ids],
+        )
+    return len(ids)
 
 
 def _view(row: Any, *, current: bool) -> LeaseView:
@@ -135,8 +176,10 @@ def _allocate(
         raise HTTPException(status_code=409, detail="no active address pool configured")
 
     site_rows = _site_leases(conn, site_id)
-    valid_rows = [r for r in site_rows if r["expires_at"] > now]
+    valid_rows = [r for r in site_rows if _is_live(r, now)]
     current_row = max(valid_rows, key=lambda r: r["id"]) if valid_rows else None
+    # Historical rows (including revoked ones) still hint at the prefix length
+    # the site used to ask for when no live lease remains.
     latest_ever = max(site_rows, key=lambda r: r["id"]) if site_rows else None
 
     # Prefix length: an existing live lease always wins (renewals keep the
@@ -156,12 +199,15 @@ def _allocate(
 
     # 1) In-place renewal: lease still valid AND its subnet is in the active
     #    pool. Only the expiry is touched; the row keeps its original pool.
+    #    The new expiry is never earlier than the recorded one, so a host
+    #    clock rollback cannot shorten a live lease.
     if current_row is not None:
         current_net = ipaddress.ip_network(current_row["cidr"])
         if network_in_pool(current_net, pool_blocks):
+            in_place_expiry = max(current_row["expires_at"], new_expiry)
             conn.execute(
                 "UPDATE leases SET expires_at=? WHERE id=?",
-                (new_expiry, current_row["id"]),
+                (in_place_expiry, current_row["id"]),
             )
             refreshed = conn.execute(
                 "SELECT * FROM leases WHERE id=?", (current_row["id"],)
@@ -196,8 +242,12 @@ def _allocate(
         )
         raise _PayloadHTTPException(status_code=507, payload=payload)
 
-    # 3) Persist the new segment; it becomes the current lease, the previous
-    #    one (if any) automatically turns into a still-valid legacy segment.
+    # 3) Persist the new segment.  Any expired lease overlapping it (fully or
+    #    partially) is permanently revoked first, so the old row keeps its
+    #    history and original expiry but can never come back under a clock
+    #    rollback.  The new segment becomes the current lease; any other live
+    #    one automatically turns into a still-valid legacy segment.
+    _revoke_reallocated(conn, free_net, now)
     cur = conn.execute(
         "INSERT INTO leases(site_id, cidr, prefix_len, pool_id, created_at, expires_at)"
         " VALUES(?,?,?,?,?,?)",
@@ -319,7 +369,9 @@ def renew(
 @app.get("/sites/{site_id}/leases", response_model=LeaseResponse)
 def site_leases(site_id: str, conn: Connection = Depends(get_conn)) -> LeaseResponse:
     now = _iso(_now())
-    rows = [r for r in _site_leases(conn, site_id) if r["expires_at"] > now]
+    # Revoked leases (addresses reallocated elsewhere) never come back, even
+    # when the host clock is turned behind their original expiry.
+    rows = [r for r in _site_leases(conn, site_id) if _is_live(r, now)]
     if not rows:
         raise HTTPException(
             status_code=404, detail=f"no active lease for site {site_id!r}"
